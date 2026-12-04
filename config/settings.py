@@ -1,25 +1,98 @@
+"""
+CareTrace – Centralized configuration.
+
+All environment variables are loaded from the .env file (if present) via
+python-dotenv, then read through os.getenv so the same code also works when
+variables are injected by the deployment environment.
+
+NEVER print or log credential values.
+"""
+
 import os
+from pathlib import Path
+from dotenv import load_dotenv
 
-# ---------------- Translation (Ollama) ----------------
-OLLAMA_BASE_URL = "http://localhost:11434"
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:3b")  # try "qwen2.5:7b" for better Gujarati->English
-OLLAMA_TIMEOUT = 300
+# ---------------------------------------------------------------------------
+# Load .env from the project root (two levels up from this file)
+# ---------------------------------------------------------------------------
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(_PROJECT_ROOT / ".env", override=False)
 
-# ---------------- Speech recognition (faster-whisper) ----------------
-# Latest Whisper: "large-v3-turbo" (needs faster-whisper >= 1.1.0).
-# Override without code changes, e.g. in .env or the shell:
-#   WHISPER_MODEL=large-v3          (slower, a bit more accurate)
-#   WHISPER_MODEL=small             (old default, fastest on CPU)
-#   WHISPER_MODEL=C:/models/my-finetuned-gujarati-ct2   (local CTranslate2 folder)
-WHISPER_MODEL = os.getenv("WHISPER_MODEL", "large-v3-turbo")
-WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cpu")          # "cpu" or "cuda"
-WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")  # "float16" on GPU
+# ==========================================
+# APPLICATION
+# ==========================================
+APP_NAME: str = os.getenv("APP_NAME", "CareTrace")
+APP_ENV: str = os.getenv("APP_ENV", "development")
+DEBUG: bool = os.getenv("DEBUG", "false").lower() == "true"
 
-# ---------------- ASR backend ----------------
-# "indic_conformer": AI4Bharat IndicConformer 600M (best for Hindi/Gujarati, MIT licence)
-# "whisper":         faster-whisper (settings above)
-ASR_BACKEND = os.getenv("ASR_BACKEND", "indic_conformer")
-INDIC_CONFORMER_MODEL = os.getenv(
-    "INDIC_CONFORMER_MODEL", "ai4bharat/indic-conformer-600m-multilingual"
+# ==========================================
+# DATABASE
+# ==========================================
+DATABASE_URL: str = os.getenv(
+    "DATABASE_URL", "sqlite:///./data/caretrace.db"
 )
-INDIC_DECODER = os.getenv("INDIC_DECODER", "ctc")  # "ctc" (faster) or "rnnt" (often more accurate)
+
+# ==========================================
+# AUTHENTICATION & SECURITY
+# ==========================================
+SECRET_KEY: str = os.getenv(
+    "SECRET_KEY",
+    "change-me-in-production-use-a-long-random-secret-key",
+)
+ALGORITHM: str = os.getenv("ALGORITHM", "HS256")
+ACCESS_TOKEN_EXPIRE_MINUTES: int = int(
+    os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "60")
+)
+
+# ==========================================
+# AI PROVIDER CONFIGURATION
+# ==========================================
+AI_PRIMARY_PROVIDER: str = os.getenv("AI_PRIMARY_PROVIDER", "gemini")
+AI_FALLBACK_PROVIDER: str = os.getenv("AI_FALLBACK_PROVIDER", "ollama")
+
+# Gemini
+GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
+GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+
+# Ollama (also used for translation fallback)
+OLLAMA_BASE_URL: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+OLLAMA_MODEL: str = os.getenv("OLLAMA_MODEL", "qwen2.5:3b")
+OLLAMA_TIMEOUT: int = int(os.getenv("OLLAMA_TIMEOUT", "300"))
+
+# ==========================================
+# SPEECH RECOGNITION
+# ==========================================
+# "indic_conformer" (best for Hindi/Gujarati) or "whisper"
+ASR_BACKEND: str = os.getenv("ASR_BACKEND", "indic_conformer")
+
+WHISPER_MODEL: str = os.getenv("WHISPER_MODEL", "large-v3-turbo")
+WHISPER_DEVICE: str = os.getenv("WHISPER_DEVICE", "cpu")
+WHISPER_COMPUTE_TYPE: str = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
+
+INDIC_CONFORMER_MODEL: str = os.getenv(
+    "INDIC_CONFORMER_MODEL",
+    "ai4bharat/indic-conformer-600m-multilingual",
+)
+INDIC_DECODER: str = os.getenv("INDIC_DECODER", "ctc")
+
+# ==========================================
+# LANGUAGE CONFIGURATION
+# ==========================================
+SUPPORTED_LANGUAGES_STR: str = os.getenv("SUPPORTED_LANGUAGES", "en,hi,gu")
+SUPPORTED_LANGUAGES: list[str] = [
+    lang.strip() for lang in SUPPORTED_LANGUAGES_STR.split(",") if lang.strip()
+]
+DEFAULT_LANGUAGE: str = os.getenv("DEFAULT_LANGUAGE", "en")
+
+# ==========================================
+# AUDIO & FILE STORAGE
+# ==========================================
+STORE_AUDIO_FILES: bool = os.getenv("STORE_AUDIO_FILES", "false").lower() == "true"
+STORE_TRANSCRIPTS: bool = os.getenv("STORE_TRANSCRIPTS", "true").lower() == "true"
+
+# ==========================================
+# SERVER CONFIGURATION
+# ==========================================
+BACKEND_HOST: str = os.getenv("BACKEND_HOST", "127.0.0.1")
+BACKEND_PORT: int = int(os.getenv("BACKEND_PORT", "8000"))
+FRONTEND_PORT: int = int(os.getenv("FRONTEND_PORT", "8501"))

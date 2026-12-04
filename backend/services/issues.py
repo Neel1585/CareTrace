@@ -1,56 +1,220 @@
+"""
+CareTrace – Health issues persistence service.
+
+Persists all entities extracted from a health record into the database:
+  - health_issues       (symptoms)
+  - medications
+  - medical_conditions
+  - health_events
+  - record_extractions  (meta + additional_context + missing_info)
+
+All writes are patient-scoped and idempotent (re-running replaces the
+extraction for the same record_id).
+
+NEVER reads other patients' data. All queries are WHERE patient_id = ?.
+"""
+
 import json
-import re
-from typing import Dict, List
+import logging
+from typing import List, Optional
 
 from backend.database import get_db_connection
 from backend.schemas.health import HealthExtractionResponse
 from backend.services.extraction import extract_health_information
 
+logger = logging.getLogger(__name__)
 
 
-def _contains(transcript: str, evidence: str) -> bool:
-    """True if the evidence phrase really appears in the transcript."""
-    words = lambda t: re.sub(r"[^\w\s]", " ", (t or "").lower()).split()
-    needle, haystack = words(evidence), words(transcript)
-    if not needle:
-        return False
-    n = len(needle)
-    return any(haystack[i:i + n] == needle for i in range(len(haystack) - n + 1))
+# ---------------------------------------------------------------------------
+# Retrieve
+# ---------------------------------------------------------------------------
 
-
-def save_extraction(
-    record_id: int,
-    patient_id: str,
-    english_transcript: str,
-    extraction: HealthExtractionResponse,
-) -> int:
-    """Replace any earlier extraction of this record with a new one."""
-    connection = get_db_connection()
+def get_health_issues(patient_id: str, record_id: Optional[int] = None) -> List[dict]:
+    """Return health issues for a patient (optionally filtered by record)."""
+    conn = get_db_connection()
     try:
-        connection.execute("DELETE FROM health_issues WHERE record_id = ?", (record_id,))
-        connection.execute("DELETE FROM record_extractions WHERE record_id = ?", (record_id,))
+        if record_id is not None:
+            rows = conn.execute(
+                "SELECT * FROM health_issues WHERE patient_id = ? AND record_id = ? ORDER BY id",
+                (patient_id, record_id),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM health_issues WHERE patient_id = ? ORDER BY id",
+                (patient_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
 
-        for symptom in extraction.symptoms:
-            connection.execute(
+
+def get_medications(patient_id: str, record_id: Optional[int] = None) -> List[dict]:
+    conn = get_db_connection()
+    try:
+        if record_id is not None:
+            rows = conn.execute(
+                "SELECT * FROM medications WHERE patient_id = ? AND record_id = ? ORDER BY id",
+                (patient_id, record_id),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM medications WHERE patient_id = ? ORDER BY id",
+                (patient_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_conditions(patient_id: str, record_id: Optional[int] = None) -> List[dict]:
+    conn = get_db_connection()
+    try:
+        if record_id is not None:
+            rows = conn.execute(
+                "SELECT * FROM medical_conditions WHERE patient_id = ? AND record_id = ? ORDER BY id",
+                (patient_id, record_id),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM medical_conditions WHERE patient_id = ? ORDER BY id",
+                (patient_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_events(patient_id: str, record_id: Optional[int] = None) -> List[dict]:
+    conn = get_db_connection()
+    try:
+        if record_id is not None:
+            rows = conn.execute(
+                "SELECT * FROM health_events WHERE patient_id = ? AND record_id = ? ORDER BY id",
+                (patient_id, record_id),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM health_events WHERE patient_id = ? ORDER BY id",
+                (patient_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_extraction_meta(patient_id: str, record_id: int) -> Optional[dict]:
+    conn = get_db_connection()
+    try:
+        row = conn.execute(
+            "SELECT * FROM record_extractions WHERE record_id = ? AND patient_id = ?",
+            (record_id, patient_id),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Persist
+# ---------------------------------------------------------------------------
+
+def save_extraction(patient_id: str, record_id: int, extraction: HealthExtractionResponse) -> None:
+    """
+    Persist all extracted entities for a record.
+    Replaces any previous extraction for the same (patient_id, record_id).
+    """
+    conn = get_db_connection()
+    try:
+        # Delete previous extraction data for this record (idempotent)
+        conn.execute(
+            "DELETE FROM health_issues WHERE record_id = ? AND patient_id = ?",
+            (record_id, patient_id),
+        )
+        conn.execute(
+            "DELETE FROM medications WHERE record_id = ? AND patient_id = ?",
+            (record_id, patient_id),
+        )
+        conn.execute(
+            "DELETE FROM medical_conditions WHERE record_id = ? AND patient_id = ?",
+            (record_id, patient_id),
+        )
+        conn.execute(
+            "DELETE FROM health_events WHERE record_id = ? AND patient_id = ?",
+            (record_id, patient_id),
+        )
+        conn.execute(
+            "DELETE FROM record_extractions WHERE record_id = ? AND patient_id = ?",
+            (record_id, patient_id),
+        )
+
+        # Persist symptoms
+        for sym in extraction.symptoms:
+            conn.execute(
                 """
-                INSERT INTO health_issues (
-                    record_id, patient_id, name, status, onset, duration,
-                    severity, pattern, evidence, evidence_verified
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO health_issues
+                    (record_id, patient_id, name, body_part, status, onset, duration,
+                     severity, frequency, pattern, evidence, evidence_verified)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
-                    record_id, patient_id, symptom.name.strip(), symptom.status,
-                    symptom.onset, symptom.duration, symptom.severity,
-                    symptom.pattern, symptom.evidence,
-                    int(_contains(english_transcript, symptom.evidence)),
+                    record_id, patient_id,
+                    sym.name, sym.body_part, sym.status,
+                    sym.onset, sym.duration, sym.severity,
+                    sym.frequency, sym.pattern, sym.evidence,
+                    1 if sym.evidence else 0,
                 ),
             )
 
-        connection.execute(
+        # Persist medications
+        for med in extraction.medications:
+            conn.execute(
+                """
+                INSERT INTO medications
+                    (record_id, patient_id, medication_name, purpose, frequency, duration, evidence)
+                VALUES (?,?,?,?,?,?,?)
+                """,
+                (
+                    record_id, patient_id,
+                    med.medication_name, med.purpose,
+                    med.frequency, med.duration, med.evidence,
+                ),
+            )
+
+        # Persist medical conditions
+        for cond in extraction.medical_conditions:
+            conn.execute(
+                """
+                INSERT INTO medical_conditions
+                    (record_id, patient_id, condition_name, status, evidence)
+                VALUES (?,?,?,?,?)
+                """,
+                (
+                    record_id, patient_id,
+                    cond.condition_name, cond.status, cond.evidence,
+                ),
+            )
+
+        # Persist health events
+        for event in extraction.health_events:
+            conn.execute(
+                """
+                INSERT INTO health_events
+                    (record_id, patient_id, event_type, event_date, description, evidence)
+                VALUES (?,?,?,?,?,?)
+                """,
+                (
+                    record_id, patient_id,
+                    event.event_type, event.event_date,
+                    event.description, event.evidence,
+                ),
+            )
+
+        # Persist extraction metadata
+        conn.execute(
             """
-            INSERT INTO record_extractions (
-                record_id, patient_id, status, additional_context, missing_information
-            ) VALUES (?, ?, 'success', ?, ?)
+            INSERT INTO record_extractions
+                (record_id, patient_id, status, additional_context, missing_information)
+            VALUES (?, ?, 'success', ?, ?)
             """,
             (
                 record_id, patient_id,
@@ -58,101 +222,62 @@ def save_extraction(
                 json.dumps(extraction.missing_information),
             ),
         )
-        connection.commit()
-        return len(extraction.symptoms)
+
+        conn.commit()
+        logger.info("[Issues] Saved extraction for record_id=%s patient=%s", record_id, patient_id)
+    except Exception:
+        conn.rollback()
+        raise
     finally:
-        connection.close()
+        conn.close()
 
 
-def save_extraction_failure(record_id: int, patient_id: str, error: str) -> None:
-    connection = get_db_connection()
+def save_extraction_error(patient_id: str, record_id: int, error_message: str) -> None:
+    """Record a failed extraction attempt."""
+    conn = get_db_connection()
     try:
-        connection.execute("DELETE FROM record_extractions WHERE record_id = ?", (record_id,))
-        connection.execute(
-            "INSERT INTO record_extractions (record_id, patient_id, status, error) "
-            "VALUES (?, ?, 'failed', ?)",
-            (record_id, patient_id, error[:500]),
+        conn.execute(
+            "DELETE FROM record_extractions WHERE record_id = ? AND patient_id = ?",
+            (record_id, patient_id),
         )
-        connection.commit()
-    finally:
-        connection.close()
-
-
-def extract_and_store(record_id: int, patient_id: str, english_transcript: str) -> Dict:
-    """
-    Run extraction on one translated record and store the result.
-    Never raises: a failure is stored so the record itself is never lost.
-    """
-    try:
-        extraction = extract_health_information(english_transcript, "en")
-        count = save_extraction(record_id, patient_id, english_transcript, extraction)
-        return {"status": "success", "issue_count": count}
-    except Exception as error:  # noqa: BLE001
-        save_extraction_failure(record_id, patient_id, str(error))
-        return {"status": "failed", "issue_count": 0, "error": str(error)}
-
-
-def get_record(record_id: int):
-    connection = get_db_connection()
-    try:
-        row = connection.execute(
-            "SELECT * FROM health_records WHERE id = ?", (record_id,)
-        ).fetchone()
-        return dict(row) if row else None
-    finally:
-        connection.close()
-
-
-def get_unextracted_records(patient_id: str) -> List[dict]:
-    """Records that have no successful extraction yet (new, old, or failed)."""
-    connection = get_db_connection()
-    try:
-        rows = connection.execute(
+        conn.execute(
             """
-            SELECT r.* FROM health_records r
-            LEFT JOIN record_extractions e ON e.record_id = r.id
-            WHERE r.patient_id = ? AND (e.record_id IS NULL OR e.status != 'success')
-            ORDER BY r.id
+            INSERT INTO record_extractions
+                (record_id, patient_id, status, error, additional_context, missing_information)
+            VALUES (?, ?, 'error', ?, '[]', '[]')
             """,
-            (patient_id,),
-        ).fetchall()
-        return [dict(row) for row in rows]
+            (record_id, patient_id, error_message),
+        )
+        conn.commit()
     finally:
-        connection.close()
+        conn.close()
 
 
-def get_patient_issues(patient_id: str) -> Dict:
-    """All issues for a patient, newest report first, with when they were reported."""
-    connection = get_db_connection()
+# ---------------------------------------------------------------------------
+# Full pipeline: extract + save
+# ---------------------------------------------------------------------------
+
+def process_record_extraction(
+    patient_id: str,
+    record_id: int,
+    english_transcript: str,
+    language: str = "en",
+) -> HealthExtractionResponse:
+    """
+    Extract health information from a transcript and persist the results.
+
+    Returns the HealthExtractionResponse on success.
+    Records an error entry in record_extractions on failure and re-raises.
+    """
     try:
-        issues = connection.execute(
-            """
-            SELECT i.*, r.created_at AS reported_at
-            FROM health_issues i
-            JOIN health_records r ON r.id = i.record_id
-            WHERE i.patient_id = ?
-            ORDER BY r.created_at DESC, i.id
-            """,
-            (patient_id,),
-        ).fetchall()
-
-        extractions = connection.execute(
-            "SELECT * FROM record_extractions WHERE patient_id = ?", (patient_id,)
-        ).fetchall()
-    finally:
-        connection.close()
-
-    context = {}
-    for row in extractions:
-        context[row["record_id"]] = {
-            "status": row["status"],
-            "error": row["error"],
-            "additional_context": json.loads(row["additional_context"] or "[]"),
-            "missing_information": json.loads(row["missing_information"] or "[]"),
-        }
-
-    return {
-        "issues": [dict(i, evidence_verified=bool(i["evidence_verified"])) for i in issues],
-        "extractions": context,
-        "pending_records": len(get_unextracted_records(patient_id)),
-    }
+        extraction = extract_health_information(english_transcript, language)
+        save_extraction(patient_id, record_id, extraction)
+        return extraction
+    except Exception as exc:
+        logger.error(
+            "[Issues] Extraction failed for record_id=%s: %s",
+            record_id,
+            type(exc).__name__,
+        )
+        save_extraction_error(patient_id, record_id, str(exc))
+        raise

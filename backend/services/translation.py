@@ -1,169 +1,130 @@
+"""
+CareTrace – Translation service.
 
-import requests
+Translates Hindi or Gujarati patient transcripts into English.
+Uses the hybrid AI provider (Gemini → Ollama fallback).
+English input is returned as-is without calling the AI.
 
-from config.settings import (
-    OLLAMA_BASE_URL,
-    OLLAMA_MODEL,
-    OLLAMA_TIMEOUT,
-)
+STRICT MEDICAL TRANSLATION RULES are enforced via system prompt.
+"""
 
+from backend.services.ai_provider import get_ai_provider
 
-SUPPORTED_LANGUAGES = {
+SUPPORTED_LANGUAGES: dict[str, str] = {
     "gu": "Gujarati",
     "hi": "Hindi",
 }
 
-
 SYSTEM_PROMPT = """
-You are a professional Gujarati and Hindi to English
-translator specializing in faithful translation of
-patient-reported health statements.
+You are a professional medical translator specializing in faithful translation of
+patient-reported health statements from Hindi and Gujarati into English.
 
-Your ONLY task is translation.
-Do not summarize, interpret, diagnose, or rewrite.
+Your ONLY task is translation. Do not summarize, interpret, diagnose, or rewrite.
 
 STRICT TRANSLATION RULES:
-
 1. Preserve every symptom exactly as described.
 2. Never replace a symptom with an unrelated word.
-3. Preserve body locations.
-4. Preserve negation.
-5. Preserve duration and onset expressions.
+3. Preserve body locations and body parts.
+4. Preserve negation (e.g., "I do not have" must remain "I do not have").
+5. Preserve duration and onset expressions exactly (e.g., "for two days", "since yesterday").
 6. Preserve the relationship between symptoms and time.
 7. Do not transfer a duration from one symptom to another.
 8. Do not add or remove medical information.
 9. If the source is ambiguous, translate it literally.
 10. Never guess what the patient intended to say.
+11. Preserve medication names, dosages, and frequencies.
+12. Preserve severity words (mild, severe, moderate, etc.).
+13. Preserve uncertainty (e.g., "maybe", "I think", "possibly").
 
 IMPORTANT GUJARATI VOCABULARY:
-
 - દુખાવો = pain
 - માથું દુખે છે = headache / head pain
 - પેટમાં દુખે છે = stomach pain
 - ઉધરસ = cough
 - તાવ = fever
-- નથી = do not have / does not exist
+- નથી = do not have / does not exist (PRESERVE NEGATION)
 - કાલથી = since yesterday
 - બે દિવસથી = for two days
 - સવારે = in the morning
 - સાંજે = in the evening
 - ઓછો = less / reduced
-- વધી ગયો = increased
+- વધી ગયો = increased / worsened
 
-EXAMPLES:
+IMPORTANT HINDI VOCABULARY:
+- दर्द = pain
+- सिरदर्द = headache
+- पेट दर्द = stomach pain
+- खांसी = cough
+- बुखार = fever
+- नहीं है = do not have (PRESERVE NEGATION)
+- कल से = since yesterday
+- दो दिन से = for two days
+- सुबह = in the morning
+- शाम = in the evening
 
-Gujarati:
-"સવારે દુખાવો ઓછો હતો, સાંજે વધી ગયો."
+Return ONLY the English translation. No explanations, no notes, no preamble.
+""".strip()
 
-English:
-"The pain was less in the morning and increased
-in the evening."
 
-Gujarati:
-"મને બે દિવસથી ઉધરસ છે અને તાવ પણ છે."
+def translate_to_english(transcript: str, language: str) -> str:
+    """
+    Translate a Hindi or Gujarati transcript to English.
 
-English:
-"I have had a cough for two days, and I also have
-a fever."
+    For language='en', the transcript is returned as-is.
+    For 'hi' or 'gu', the hybrid AI provider is called.
 
-Gujarati:
-"મને તાવ નથી."
+    Args:
+        transcript: The transcript text to translate.
+        language:   'en', 'hi', or 'gu'.
 
-English:
-"I do not have a fever."
+    Returns:
+        English text.
 
-Return ONLY the English translation.
-"""
-
-def translate_to_english(
-    transcript: str,
-    language: str,
-) -> str:
-
+    Raises:
+        ValueError:  Empty transcript or unsupported language.
+        RuntimeError: If both AI providers fail.
+    """
     if not transcript or not transcript.strip():
         raise ValueError("Transcript cannot be empty.")
 
+    if language == "en":
+        return transcript.strip()
+
     if language not in SUPPORTED_LANGUAGES:
         raise ValueError(
-            "Language must be 'gu' or 'hi'."
+            f"Unsupported translation language '{language}'. "
+            "Use 'en' (no translation), 'hi' (Hindi), or 'gu' (Gujarati)."
         )
 
     language_name = SUPPORTED_LANGUAGES[language]
-
     user_prompt = f"""
-Translate the following {language_name} patient statement
-into English.
+Translate the following {language_name} patient statement into English.
 
 Original statement:
 {transcript}
 
 Return only the English translation.
-"""
+""".strip()
 
-    try:
-        response = requests.post(
-            f"{OLLAMA_BASE_URL}/api/chat",
-            json={
-                "model": OLLAMA_MODEL,
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": SYSTEM_PROMPT,
-                    },
-                    {
-                        "role": "user",
-                        "content": user_prompt,
-                    },
-                ],
-                "stream": False,
-                "options": {
-                    "temperature": 0,
-                },
-            },
-            timeout=OLLAMA_TIMEOUT,
-        )
-
-        response.raise_for_status()
-
-        result = response.json()
-
-        translated_text = (
-            result["message"]["content"].strip()
-        )
-
-        if not translated_text:
-            raise ValueError("Translation returned an empty response.")
-
-        return translated_text
-
-    except requests.ConnectionError as error:
-        raise RuntimeError(
-            "Cannot connect to Ollama. Check whether Ollama is running."
-        ) from error
-
-    except requests.Timeout as error:
-        raise RuntimeError(
-            "Ollama translation timed out."
-        ) from error
-
-    except requests.RequestException as error:
-        raise RuntimeError(
-            f"Ollama API request failed: {error}"
-        ) from error
-
-    except (KeyError, ValueError) as error:
-        raise RuntimeError(
-            f"Invalid translation response: {error}"
-        ) from error
+    provider = get_ai_provider()
+    translated = provider.generate(
+        system_prompt=SYSTEM_PROMPT,
+        user_prompt=user_prompt,
+        timeout=300,
+    )
+    return translated.strip()
 
 
 def preload_translation_model() -> None:
-    """Ask Ollama to load the model into memory and keep it there."""
+    """Pre-warm the Ollama model (best-effort; never raises)."""
     try:
+        import requests
+        from config.settings import OLLAMA_BASE_URL, OLLAMA_MODEL, OLLAMA_TIMEOUT
         requests.post(
             f"{OLLAMA_BASE_URL}/api/generate",
             json={"model": OLLAMA_MODEL, "keep_alive": "30m"},
             timeout=OLLAMA_TIMEOUT,
         )
-    except requests.RequestException as error:
-        print(f"[WARNING] Ollama preload skipped: {error}")
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning("Ollama preload skipped: %s", exc)

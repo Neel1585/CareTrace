@@ -1,22 +1,26 @@
+# Environment variables
+.env
+.env.*
+!.env.example
+
 # Python
 __pycache__/
 *.py[cod]
 .venv/
-venv/
 
-# Secrets
-.env
+# Database
+*.db
+*.sqlite
+*.sqlite3
+data/
 
-# Audio and sensitive data
+# Temporary audio
 *.wav
 *.mp3
 *.m4a
 *.ogg
-data/*
-!data/sample_inputs/
-!data/sample_inputs/.gitkeep
-data/caretrace.db
 
-# Test artifacts
+# Generated files
 .pytest_cache/
-.coverage
+.mypy_cache/
+.ruff_cache/

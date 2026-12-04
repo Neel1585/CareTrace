@@ -1,158 +1,112 @@
+"""
+CareTrace – Health information extraction service.
 
-import requests
+Uses the hybrid AI provider (Gemini → Ollama fallback).
+Extracts symptoms, medications, conditions, events, lifestyle info.
+
+NEVER invents or infers medical information not stated by the patient.
+"""
 
 from backend.schemas.health import HealthExtractionResponse
-from config.settings import (
-    OLLAMA_BASE_URL,
-    OLLAMA_MODEL,
-    OLLAMA_TIMEOUT,
-)
+from backend.services.ai_provider import get_ai_provider
 
 SYSTEM_PROMPT = """
-You are a careful health-information extraction system.
+You are a careful health-information extraction system for a personal health timeline app.
 
-Your task is to extract structured information from
-English patient-reported health statements.
+Your task is to extract structured information from English patient-reported health statements.
 
-IMPORTANT RULES:
+CRITICAL RULES:
+1. Extract ONLY information explicitly stated by the patient.
+2. NEVER diagnose, infer, or recommend treatment.
+3. NEVER invent symptoms, durations, dates, medications, or severity.
+4. Distinguish patient-reported facts from uncertain information.
+5. Identify every distinct symptom, medication, and condition separately.
+6. Use concise, normalized English for symptom and condition names.
+7. For each symptom and medication, include the exact supporting transcript phrase as evidence.
 
-1. Extract only information explicitly stated by the patient.
-2. Never diagnose or recommend treatment.
-3. Never invent symptoms, dates, durations, or severity.
-4. Identify every distinct symptom separately.
-5. Never combine different symptoms into a generic symptom.
-6. Use concise normalized English symptom names.
+SYMPTOM RULES:
+- Extract each symptom separately. Do not merge different symptoms.
+- "headache" means headache. "stomach pain" means stomach pain. Do not substitute.
+- For status: "present" if the patient says they have it; "absent" if they deny it; "unclear" if ambiguous.
+- Preserve negation: "I do not have a fever" → fever status=absent.
+- Extract severity ONLY if the patient explicitly states it (e.g., "severe", "mild").
+- Extract duration ONLY if explicitly stated (e.g., "for two days").
+- Extract onset ONLY if explicitly stated (e.g., "since yesterday").
+- Record patterns if the symptom changes (e.g., "worse at night").
 
-SYMPTOM IDENTIFICATION:
+MEDICATION RULES:
+- Only include medications mentioned by name.
+- Do NOT include medications that are merely suggested.
+- Record purpose, frequency, and duration ONLY if explicitly stated.
 
-- headache means headache.
-- stomach pain means stomach pain.
-- cough means cough.
-- fever means fever.
-- Do not replace one symptom with another.
-- Do not merge multiple symptoms into a single entry.
+MEDICAL CONDITIONS:
+- Include conditions mentioned as existing diagnoses or historical conditions.
+- status="current" if ongoing, "historical" if past, "uncertain" if unclear.
 
-NEGATION:
+HEALTH EVENTS:
+- Include notable events: improvement, worsening, doctor visits, tests, procedures.
+- Include only events explicitly mentioned by the patient.
 
-- "I do not have a fever" means fever is absent.
-- "I have a fever" means fever is present.
-- Distinguish absent symptoms from present symptoms.
-
-TEMPORAL INFORMATION:
-
-- "since yesterday" should be extracted as onset.
-- "for two days" should be extracted as duration.
-- Preserve the stated time expression.
-- Do not invent calendar dates.
-- Associate temporal information with the correct symptom.
-
-SYMPTOM PATTERNS:
-
-- "The pain was less in the morning and increased
-  in the evening" describes one symptom.
-- Record this change in the pattern field.
-- Do not create duplicate symptoms for different times.
-- Do not put explicitly stated patterns in missing_information.
-
-SEVERITY:
-
-- Extract severity only when explicitly mentioned.
-- Do not infer severity from the symptom name.
-
-EVIDENCE:
-
-- Every symptom must include the exact English
-  phrase from the input that supports its extraction.
-- Never create evidence that does not exist in the input.
+LIFESTYLE:
+- Include only explicitly mentioned diet, sleep, exercise, or precaution information.
 
 MISSING INFORMATION:
+- List only genuinely missing useful information (e.g., "severity of headache not stated").
+- Do NOT list information that was provided.
+- Do NOT list information that is irrelevant to the transcript.
 
-- Include only useful information that is genuinely missing.
-- Do not ask about information already provided.
+Return valid JSON exactly matching the provided schema.
+""".strip()
 
-Return valid JSON matching the supplied schema.
-"""
 
 def extract_health_information(
     transcript: str,
-    language: str,
+    language: str = "en",
 ) -> HealthExtractionResponse:
+    """
+    Extract structured health information from an English transcript.
 
+    Args:
+        transcript: The English transcript to analyze.
+        language:   The language code of the original recording (for context).
+
+    Returns:
+        HealthExtractionResponse with all extracted entities.
+
+    Raises:
+        ValueError:  If transcript is empty.
+        RuntimeError: If the AI provider fails.
+    """
     if not transcript or not transcript.strip():
         raise ValueError("Transcript cannot be empty.")
 
-    if language not in ["hi", "gu", "en"]:
-        raise ValueError("Language must be 'hi' or 'gu' or 'en'.")
-
     user_prompt = f"""
-        Extract health information from the following transcript.
+Extract health information from the following patient statement.
 
-        Transcript language: {language}
+Transcript language (original): {language}
 
-        Transcript:
-        <transcript>
-        {transcript}
-        </transcript>
+Transcript:
+<transcript>
+{transcript}
+</transcript>
 
-        Remember:
-        - Do not assume missing information.
-        - Preserve the original evidence.
-        - Return only information supported by the transcript.
-    """
+Rules:
+- Extract only information explicitly stated.
+- Do not assume or infer missing information.
+- Return only information supported by the transcript.
+- Preserve exact evidence phrases from the transcript.
+""".strip()
 
-    try:
-        response = requests.post(
-            f"{OLLAMA_BASE_URL}/api/chat",
-            json={
-                "model": OLLAMA_MODEL,
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": SYSTEM_PROMPT,
-                    },
-                    {
-                        "role": "user",
-                        "content": user_prompt,
-                    },
-                ],
-                "format": HealthExtractionResponse.model_json_schema(),
-                "stream": False,
-                "options": {
-                    "temperature": 0,
-                },
-            },
-            timeout=OLLAMA_TIMEOUT,
-        )
+    provider = get_ai_provider()
+    schema = HealthExtractionResponse.model_json_schema()
 
-        response.raise_for_status()
+    raw_json = provider.generate_json(
+        system_prompt=SYSTEM_PROMPT,
+        user_prompt=user_prompt,
+        schema=schema,
+        timeout=180,
+    )
 
-        result = response.json()
-
-        extracted_json = result["message"]["content"]
-
-        validated_result = HealthExtractionResponse.model_validate_json(
-            extracted_json
-        )
-
-        return validated_result
-
-    except requests.ConnectionError as error:
-        raise RuntimeError(
-            "Cannot connect to Ollama. "
-            "Make sure Ollama is running."
-        ) from error
-
-    except requests.Timeout as error:
-        raise RuntimeError(
-            "Ollama extraction timed out."
-        ) from error
-
-    except requests.RequestException as error:
-        raise RuntimeError(
-            f"Ollama API request failed: {error}"
-        ) from error
-
-    except (KeyError, ValueError) as error:
-        raise RuntimeError(
-            f"Invalid response from Ollama: {error}"
-        ) from error
+    # Parse and validate
+    result = HealthExtractionResponse.model_validate_json(raw_json)
+    return result
